@@ -204,35 +204,67 @@ def format_size(size: int) -> str:
     return f"{size:.2f} PB"
 
 
+def _vaults_root() -> str:
+    """Возвращает канонический путь к корню хранилищ."""
+    return os.path.realpath(VAULTS_DIR)
+
+
+def _is_within_vaults(path: str) -> bool:
+    """Проверяет путь с учётом симлинков и границы корня."""
+    root = _vaults_root()
+    candidate = os.path.realpath(path)
+    try:
+        return os.path.commonpath((root, candidate)) == root
+    except ValueError:
+        # Например, разные диски в Windows.
+        return False
+
+
 def safe_join(*parts) -> str:
     """
     Безопасно джойнит путь внутри VAULTS_DIR.
-    Возвращает абсолютный путь или бросает ValueError при попытке выхода.
+
+    Проверка через ``abspath`` защищает только от ``..``. Канонизация через
+    ``realpath`` дополнительно не даёт использовать симлинк внутри vaults для
+    чтения файлов за пределами хранилищ.
     """
-    joined = os.path.abspath(os.path.join(VAULTS_DIR, *parts))
-    if not (joined == VAULTS_DIR or joined.startswith(VAULTS_DIR + os.sep)):
+    try:
+        joined = os.path.realpath(os.path.join(VAULTS_DIR, *parts))
+    except (TypeError, ValueError):
+        raise ValueError("Invalid path") from None
+    if not _is_within_vaults(joined):
         raise ValueError("Path escapes vaults directory")
     return joined
 
 
 def to_rel_path(abs_path: str) -> str:
     """Возвращает путь относительно VAULTS_DIR, с прямыми слешами."""
-    rel = os.path.relpath(abs_path, VAULTS_DIR)
+    rel = os.path.relpath(os.path.abspath(abs_path), os.path.abspath(VAULTS_DIR))
     if rel == ".":
         return ""
     return rel.replace(os.sep, "/")
 
 
 def count_dir_items(path: str) -> tuple:
-    """Возвращает (кол-во файлов рекурсивно, суммарный размер)"""
+    """Возвращает (кол-во файлов рекурсивно, суммарный размер)."""
     total_files = 0
     total_size = 0
     try:
-        for root, _, files in os.walk(path):
-            total_files += len(files)
-            for f in files:
+        for root, dirs, files in os.walk(path, followlinks=False):
+            # Не учитываем симлинки, ведущие наружу, даже если они появились
+            # после проверки корневого пути.
+            dirs[:] = [
+                name for name in dirs
+                if _is_within_vaults(os.path.join(root, name))
+            ]
+            safe_files = [
+                name for name in files
+                if _is_within_vaults(os.path.join(root, name))
+            ]
+            total_files += len(safe_files)
+            for name in safe_files:
                 try:
-                    total_size += os.path.getsize(os.path.join(root, f))
+                    total_size += os.path.getsize(os.path.join(root, name))
                 except OSError:
                     pass
     except OSError:
@@ -247,8 +279,17 @@ def list_directory(rel_path: str) -> dict:
         raise FileNotFoundError(rel_path)
 
     entries = []
+    is_vault_root = to_rel_path(abs_path) == ""
     for name in os.listdir(abs_path):
+        # .gitkeep is only a repository placeholder for the otherwise empty
+        # vaults/ directory, not a shared file.
+        if is_vault_root and name == ".gitkeep":
+            continue
         full = os.path.join(abs_path, name)
+        if not _is_within_vaults(full):
+            # Не показываем внешние симлинки, чтобы их нельзя было открыть
+            # через следующий запрос.
+            continue
         try:
             stat = os.stat(full)
         except OSError:
@@ -269,7 +310,7 @@ def list_directory(rel_path: str) -> dict:
         entries.append(item)
 
     return {
-        "path": rel_path,
+        "path": to_rel_path(abs_path),
         "entries": entries,
     }
 
@@ -280,7 +321,12 @@ def list_vaults() -> list:
     if not os.path.isdir(VAULTS_DIR):
         return result
     for name in sorted(os.listdir(VAULTS_DIR)):
-        full = os.path.join(VAULTS_DIR, name)
+        try:
+            full = safe_join(name)
+        except ValueError:
+            # Симлинк на каталог за пределами vaults не должен становиться
+            # доступным хранилищем.
+            continue
         if not os.path.isdir(full):
             continue
         files_count, total_size = count_dir_items(full)
@@ -301,9 +347,22 @@ def search_files(query: str, base_path: str = "") -> list:
     if not query:
         return []
     abs_base = safe_join(base_path)
+    if not os.path.isdir(abs_base):
+        raise FileNotFoundError(base_path)
+
     results = []
-    for root, dirs, files in os.walk(abs_base):
-        for name in dirs + files:
+    for root, dirs, files in os.walk(abs_base, followlinks=False):
+        dirs[:] = [
+            name for name in dirs
+            if _is_within_vaults(os.path.join(root, name))
+        ]
+        safe_files = [
+            name for name in files
+            if _is_within_vaults(os.path.join(root, name))
+        ]
+        for name in dirs + safe_files:
+            if root == abs_base and name == ".gitkeep":
+                continue
             if query in name.lower():
                 full = os.path.join(root, name)
                 is_dir = os.path.isdir(full)

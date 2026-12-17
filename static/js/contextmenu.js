@@ -102,7 +102,13 @@ window.ctxMenu = {
 function copyLink(item) {
     const url = location.origin + '/api/download/' +
     encodeURIComponent(item.path).replace(/%2F/g, '/');
-    navigator.clipboard.writeText(url).then(() => toast(i18n.t('link_copied')));
+    if (!navigator.clipboard) {
+        toast(i18n.t('copy_failed'));
+        return;
+    }
+    navigator.clipboard.writeText(url)
+        .then(() => toast(i18n.t('link_copied')))
+        .catch(() => toast(i18n.t('copy_failed')));
 }
 
 async function downloadZip(path) {
@@ -119,8 +125,10 @@ async function downloadZip(path) {
     // Получим общий размер
     let totalSize = 0;
     try {
-        const meta = await fetch('/api/zip-size/' +
-        encodeURIComponent(path).replace(/%2F/g, '/')).then(r => r.json());
+        const metaResponse = await fetch('/api/zip-size/' +
+        encodeURIComponent(path).replace(/%2F/g, '/'));
+        if (!metaResponse.ok) throw new Error('zip size failed');
+        const meta = await metaResponse.json();
         totalSize = meta.size || 0;
         stats.textContent = `0 / ${meta.size_human}`;
     } catch (e) {}
@@ -130,6 +138,7 @@ async function downloadZip(path) {
         const url = '/api/download-zip/' +
         encodeURIComponent(path).replace(/%2F/g, '/');
         const res = await fetch(url);
+        if (!res.ok || !res.body) throw new Error('zip download failed');
         const reader = res.body.getReader();
         const chunks = [];
         let received = 0;
@@ -156,6 +165,7 @@ async function downloadZip(path) {
         toast(i18n.t('zip_ready'));
     } catch (e) {
         console.error(e);
+        toast(i18n.t('download_failed'));
     } finally {
         setTimeout(() => bar.classList.add('hidden'), 1500);
     }

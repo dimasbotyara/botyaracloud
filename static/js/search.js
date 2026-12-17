@@ -1,5 +1,7 @@
 window.searchModule = {
     timer: null,
+    requestId: 0,
+    controller: null,
 
     init() {
         const input = document.getElementById('search-input');
@@ -10,9 +12,19 @@ window.searchModule = {
         });
     },
 
+    cancel() {
+        this.requestId++;
+        if (this.controller) this.controller.abort();
+        this.controller = null;
+        clearTimeout(this.timer);
+    },
+
     async perform(q) {
         const results = document.getElementById('search-results');
         const explorerEl = document.getElementById('explorer');
+        const requestId = ++this.requestId;
+        if (this.controller) this.controller.abort();
+        this.controller = null;
         if (!q.trim()) {
             results.classList.add('hidden');
             explorerEl.classList.remove('hidden');
@@ -21,14 +33,21 @@ window.searchModule = {
         explorerEl.classList.add('hidden');
         results.classList.remove('hidden');
         results.innerHTML = `<div class="loading"><span class="nf spin">&#xf021;</span></div>`;
+        const controller = new AbortController();
+        this.controller = controller;
         try {
             const url = '/api/search?q=' + encodeURIComponent(q) +
             '&path=' + encodeURIComponent(explorer.currentPath);
-            const res = await fetch(url);
+            const res = await fetch(url, { signal: controller.signal });
+            if (!res.ok) throw new Error('search failed');
             const data = await res.json();
-            this.render(data.results, q);
+            if (requestId !== this.requestId) return;
+            this.render(data.results || [], q);
         } catch (e) {
+            if (e.name === 'AbortError' || requestId !== this.requestId) return;
             results.innerHTML = `<div class="empty-state"><span class="nf">&#xf071;</span>Ошибка</div>`;
+        } finally {
+            if (requestId === this.requestId) this.controller = null;
         }
     },
 
@@ -46,12 +65,9 @@ window.searchModule = {
         ${i18n.t('search_results_for')}: <b>${escapeHtml(q)}</b> (${items.length})
         </div>
         <div class="file-list">${items.map(i => this.renderItem(i)).join('')}</div>`;
-        // Переиспользуем bindItems (нужно временно сохранить entries)
-        const originalEntries = explorer.entries;
-        explorer.entries = items;
-        explorer.bindItems(el);
-        // Не восстанавливаем entries сразу, потому что клики берут из массива —
-        // после клика произойдёт navigate, который перезагрузит entries.
+        // Поиск не должен подменять explorer.entries: после очистки поиска
+        // основной список остаётся кликабельным.
+        explorer.bindItems(el, items);
     },
 
     renderItem(item) {

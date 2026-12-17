@@ -1,9 +1,8 @@
 import os
-import threading
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
 from config import VAULTS_DIR
-from utils import to_rel_path
+from utils import safe_join, to_rel_path
 
 
 class VaultEventHandler(FileSystemEventHandler):
@@ -14,8 +13,11 @@ class VaultEventHandler(FileSystemEventHandler):
     def _emit(self, event_name: str, src_path: str, is_dir: bool, dest_path: str = None):
         try:
             rel = to_rel_path(src_path)
-        except Exception:
+            # Проверяет и обычные пути, и симлинки, появившиеся в vaults/.
+            safe_join(rel)
+        except (OSError, ValueError):
             return
+
         parent = os.path.dirname(rel).replace(os.sep, "/")
         data = {
             "path": rel,
@@ -23,15 +25,22 @@ class VaultEventHandler(FileSystemEventHandler):
             "is_dir": is_dir,
             "name": os.path.basename(rel),
         }
+        rooms = {f"path:{parent}"}
         if dest_path:
             try:
-                data["dest_path"] = to_rel_path(dest_path)
-                data["dest_parent"] = os.path.dirname(
-                    to_rel_path(dest_path)
-                ).replace(os.sep, "/")
-            except Exception:
-                pass
-        self.socketio.emit(event_name, data)
+                dest_rel = to_rel_path(dest_path)
+                safe_join(dest_rel)
+                data["dest_path"] = dest_rel
+                data["dest_parent"] = os.path.dirname(dest_rel).replace(os.sep, "/")
+                rooms.add(f"path:{data['dest_parent']}")
+            except (OSError, ValueError):
+                # Не отправляем событие с небезопасным destination.
+                return
+
+        # События файлов идут только подписчикам соответствующих каталогов.
+        # Раньше они отправлялись всем клиентам и раскрывали имена файлов.
+        for room in rooms:
+            self.socketio.emit(event_name, data, to=room)
         # Также вещаем в общий канал для главной страницы (обновление хранилищ)
         self.socketio.emit("vaults_changed", {})
 
@@ -57,6 +66,5 @@ def start_watcher(socketio):
     observer = Observer()
     observer.schedule(VaultEventHandler(socketio), VAULTS_DIR, recursive=True)
     observer.daemon = True
-    thread = threading.Thread(target=observer.start, daemon=True)
     observer.start()
     return observer

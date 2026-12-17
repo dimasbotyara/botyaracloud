@@ -1,6 +1,8 @@
 window.viewer = {
     modal: null,
     body: null,
+    requestId: 0,
+    controller: null,
 
     init() {
         this.modal = document.getElementById('viewer-modal');
@@ -16,6 +18,10 @@ window.viewer = {
     },
 
     async open(item) {
+        const requestId = ++this.requestId;
+        if (this.controller) this.controller.abort();
+        const controller = new AbortController();
+        this.controller = controller;
         const encPath = encodeURIComponent(item.path).replace(/%2F/g, '/');
         document.getElementById('viewer-name').textContent = item.name;
         const iconEl = document.getElementById('viewer-icon');
@@ -51,8 +57,12 @@ window.viewer = {
                 break;
             case 'code':
                 try {
-                    const res = await fetch(`/api/preview/${encPath}`);
+                    const res = await fetch(`/api/preview/${encPath}`, {
+                        signal: controller.signal,
+                    });
+                    if (!res.ok) throw new Error('preview failed');
                     const data = await res.json();
+                    if (requestId !== this.requestId) return;
                     this.body.innerHTML = `
                     <style>${data.css}</style>
                     <div class="viewer-code-wrap">
@@ -61,6 +71,7 @@ window.viewer = {
                         ${data.html}
                         </div>`;
                 } catch (e) {
+                    if (e.name === 'AbortError' || requestId !== this.requestId) return;
                     this.body.innerHTML = `<div class="viewer-unsupported">
                     <span class="nf">&#xf071;</span>Preview failed</div>`;
                 }
@@ -75,6 +86,9 @@ window.viewer = {
     },
 
     close() {
+        this.requestId++;
+        if (this.controller) this.controller.abort();
+        this.controller = null;
         this.modal.classList.add('hidden');
         this.body.innerHTML = '';
     }

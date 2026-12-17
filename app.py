@@ -1,5 +1,5 @@
 import os
-import io
+import tempfile
 import zipfile
 from flask import (
     Flask, render_template, request, jsonify,
@@ -30,6 +30,30 @@ app.config["MAX_CONTENT_LENGTH"] = None
 socketio = SocketIO(app, cors_allowed_origins="*", async_mode="threading")
 
 init_db()
+
+
+def _safe_walk(path):
+    """Итерирует только файлы и каталоги внутри vaults/."""
+    for root, dirs, files in os.walk(path, followlinks=False):
+        safe_dirs = []
+        for name in dirs:
+            full = os.path.join(root, name)
+            try:
+                safe_join(to_rel_path(full))
+            except ValueError:
+                continue
+            safe_dirs.append(name)
+        dirs[:] = safe_dirs
+
+        safe_files = []
+        for name in files:
+            full = os.path.join(root, name)
+            try:
+                safe_join(to_rel_path(full))
+            except ValueError:
+                continue
+            safe_files.append(name)
+        yield root, safe_dirs, safe_files
 
 
 def get_client_id() -> str:
@@ -80,6 +104,8 @@ def api_search():
         results = search_files(q, base)
     except ValueError:
         return jsonify({"error": "invalid_path"}), 400
+    except FileNotFoundError:
+        return jsonify({"error": "not_found"}), 404
     return jsonify({"results": results, "query": q})
 
 
@@ -113,33 +139,40 @@ def api_download_zip(subpath):
     base_name = os.path.basename(abs_path) or "vault"
 
     def generate():
-        buffer = io.BytesIO()
-        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
-            for root, dirs, files in os.walk(abs_path):
-                if not dirs and not files:
-                    arc = os.path.relpath(root, abs_path).replace(os.sep, "/") + "/"
-                    if arc != "./":
-                        zf.writestr(arc, "")
-                for f in files:
-                    full = os.path.join(root, f)
-                    arc = os.path.relpath(full, abs_path).replace(os.sep, "/")
-                    try:
-                        zf.write(full, arc)
-                    except OSError:
-                        continue
-                    buffer.seek(0)
-                    chunk = buffer.read()
-                    if chunk:
-                        yield chunk
-                    buffer.seek(0)
-                    buffer.truncate(0)
-        buffer.seek(0)
-        remaining = buffer.read()
-        if remaining:
-            yield remaining
+        # Архив нельзя отдавать кусками до закрытия ZipFile: центральный
+        # каталог содержит абсолютные смещения заголовков. Используем
+        # spooled-файл, чтобы большие архивы не занимали всю RAM.
+        with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024) as archive:
+            with zipfile.ZipFile(
+                archive, "w", zipfile.ZIP_DEFLATED, allowZip64=True
+            ) as zf:
+                for root, dirs, files in _safe_walk(abs_path):
+                    if not dirs and not files:
+                        arc = os.path.relpath(root, abs_path).replace(os.sep, "/") + "/"
+                        if arc != "./":
+                            zf.writestr(arc, "")
+                    for filename in files:
+                        full = os.path.join(root, filename)
+                        arc = os.path.relpath(full, abs_path).replace(os.sep, "/")
+                        try:
+                            zf.write(full, arc)
+                        except OSError:
+                            continue
+            archive.seek(0)
+            while True:
+                chunk = archive.read(1024 * 1024)
+                if not chunk:
+                    break
+                yield chunk
 
+    safe_name = (
+        base_name.replace("\\", "_")
+        .replace('"', "'")
+        .replace("\r", "")
+        .replace("\n", "")
+    )
     resp = Response(stream_with_context(generate()), mimetype="application/zip")
-    resp.headers["Content-Disposition"] = f'attachment; filename="{base_name}.zip"'
+    resp.headers["Content-Disposition"] = f'attachment; filename="{safe_name}.zip"'
     return resp
 
 
@@ -153,10 +186,10 @@ def api_zip_size(subpath):
         abort(404)
     total = 0
     files_count = 0
-    for root, _, files in os.walk(abs_path):
-        for f in files:
+    for root, _, files in _safe_walk(abs_path):
+        for filename in files:
             try:
-                total += os.path.getsize(os.path.join(root, f))
+                total += os.path.getsize(os.path.join(root, filename))
                 files_count += 1
             except OSError:
                 pass
@@ -263,13 +296,21 @@ def on_connect():
 @socketio.on("subscribe_path")
 def on_subscribe(data):
     path = (data or {}).get("path", "")
-    join_room(f"path:{path}")
+    try:
+        normalized = to_rel_path(safe_join(path))
+    except (TypeError, ValueError):
+        return
+    join_room(f"path:{normalized}")
 
 
 @socketio.on("unsubscribe_path")
 def on_unsubscribe(data):
     path = (data or {}).get("path", "")
-    leave_room(f"path:{path}")
+    try:
+        normalized = to_rel_path(safe_join(path))
+    except (TypeError, ValueError):
+        return
+    leave_room(f"path:{normalized}")
 
 
 # ===================== ЗАПУСК =====================

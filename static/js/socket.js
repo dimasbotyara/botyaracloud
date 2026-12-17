@@ -10,6 +10,13 @@ window.sock = {
             return;
         }
         this.io = io();
+        this.io.on('connect', () => {
+            // Socket.IO не восстанавливает membership комнат после
+            // переподключения автоматически.
+            if (this.currentPath !== null) {
+                this.io.emit('subscribe_path', { path: this.currentPath });
+            }
+        });
         ['file_created', 'file_deleted', 'file_modified', 'file_moved', 'vaults_changed']
         .forEach(evt => {
             this.io.on(evt, (data) => this.emit(evt, data));

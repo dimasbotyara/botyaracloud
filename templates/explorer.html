@@ -50,6 +50,6 @@
 
 {% block scripts %}
 <script>
-  window.PAGE = { type: 'explorer', initialPath: "{{ initial_path|e }}" };
+  window.PAGE = { type: 'explorer', initialPath: {{ initial_path|tojson }} };
 </script>
 {% endblock %}
