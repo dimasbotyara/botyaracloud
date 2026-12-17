@@ -3,11 +3,19 @@ window.explorer = {
     entries: [],
     history: [],
     historyIdx: -1,
+    loadRequestId: 0,
+    loadController: null,
 
     init(initialPath) {
         this.currentPath = initialPath || '';
         this.history = [this.currentPath];
         this.historyIdx = 0;
+        // Сохраняем состояние первой записи, чтобы browser back/forward не
+        // терял путь после перехода в папки.
+        window.history.replaceState(
+            { path: this.currentPath, explorerIndex: this.historyIdx },
+            '', window.location.href
+        );
 
         document.getElementById('btn-back').addEventListener('click', () => this.back());
         document.getElementById('btn-forward').addEventListener('click', () => this.forward());
@@ -79,22 +87,31 @@ window.explorer = {
 
     async load() {
         const el = document.getElementById('explorer');
+        const requestId = ++this.loadRequestId;
+        if (this.loadController) this.loadController.abort();
+        const controller = new AbortController();
+        this.loadController = controller;
         el.innerHTML = `<div class="loading"><span class="nf spin">&#xf021;</span></div>`;
         try {
             const url = '/api/list/' +
             encodeURIComponent(this.currentPath).replace(/%2F/g, '/');
-            const res = await fetch(url);
+            const res = await fetch(url, { signal: controller.signal });
             if (!res.ok) throw new Error('load failed');
             const data = await res.json();
+            // Быстрый переход мог завершить более новый запрос раньше этого.
+            if (requestId !== this.loadRequestId) return;
             this.entries = data.entries;
             this.render();
             this.renderBreadcrumb();
             sock.subscribe(this.currentPath);
         } catch (e) {
+            if (e.name === 'AbortError' || requestId !== this.loadRequestId) return;
             el.innerHTML = `<div class="empty-state">
             <span class="nf">&#xf071;</span>
             <div>Ошибка загрузки</div>
             </div>`;
+        } finally {
+            if (requestId === this.loadRequestId) this.loadController = null;
         }
     },
 
@@ -146,10 +163,10 @@ window.explorer = {
         </div>`;
     },
 
-    bindItems(root) {
+    bindItems(root, entries = this.entries) {
         root.querySelectorAll('.file-item').forEach(el => {
             const path = el.dataset.path;
-            const item = this.entries.find(e => e.path === path);
+            const item = entries.find(e => e.path === path);
             if (!item) return;
 
             el.addEventListener('click', (e) => {
@@ -195,6 +212,16 @@ window.explorer = {
         });
     },
 
+    hideSearch() {
+        const input = document.getElementById('search-input');
+        if (input) input.value = '';
+        if (window.searchModule && typeof searchModule.cancel === 'function') {
+            searchModule.cancel();
+        }
+        document.getElementById('search-results').classList.add('hidden');
+        document.getElementById('explorer').classList.remove('hidden');
+    },
+
     navigate(path, pushHistory = true) {
         if (path === this.currentPath) return;
         this.currentPath = path;
@@ -204,31 +231,30 @@ window.explorer = {
             this.historyIdx = this.history.length - 1;
         }
         const url = '/browse/' + encodeURIComponent(path).replace(/%2F/g, '/');
-        window.history.pushState({ path }, '', url);
-        // Спрятать поиск
-        document.getElementById('search-input').value = '';
-        document.getElementById('search-results').classList.add('hidden');
-        document.getElementById('explorer').classList.remove('hidden');
+        if (pushHistory) {
+            window.history.pushState(
+                { path, explorerIndex: this.historyIdx }, '', url
+            );
+        } else {
+            window.history.replaceState(
+                { path, explorerIndex: this.historyIdx }, '', url
+            );
+        }
+        this.hideSearch();
         this.load();
     },
 
     back() {
         if (this.historyIdx > 0) {
-            this.historyIdx--;
-            this.currentPath = this.history[this.historyIdx];
-            window.history.pushState({ path: this.currentPath }, '',
-                                     '/browse/' + encodeURIComponent(this.currentPath).replace(/%2F/g, '/'));
-            this.load();
+            this.hideSearch();
+            window.history.back();
         }
     },
 
     forward() {
         if (this.historyIdx < this.history.length - 1) {
-            this.historyIdx++;
-            this.currentPath = this.history[this.historyIdx];
-            window.history.pushState({ path: this.currentPath }, '',
-                                     '/browse/' + encodeURIComponent(this.currentPath).replace(/%2F/g, '/'));
-            this.load();
+            this.hideSearch();
+            window.history.forward();
         }
     },
 
@@ -253,8 +279,23 @@ window.explorer = {
 // popstate — навигация браузера назад/вперёд
 window.addEventListener('popstate', (e) => {
     if (window.PAGE && window.PAGE.type === 'explorer') {
-        const path = (e.state && e.state.path) || '';
+        const path = (e.state && typeof e.state.path === 'string')
+            ? e.state.path : '';
+        const stateIndex = e.state && Number.isInteger(e.state.explorerIndex)
+            ? e.state.explorerIndex : -1;
+        if (stateIndex >= 0 && explorer.history[stateIndex] === path) {
+            explorer.historyIdx = stateIndex;
+        } else {
+            const idx = explorer.history.indexOf(path);
+            if (idx >= 0) {
+                explorer.historyIdx = idx;
+            } else {
+                explorer.history = [path];
+                explorer.historyIdx = 0;
+            }
+        }
         explorer.currentPath = path;
+        explorer.hideSearch();
         explorer.load();
     }
 });
